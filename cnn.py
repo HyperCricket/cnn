@@ -1,5 +1,7 @@
 import numpy as np
 
+BATCH_AX, CH_AX, OUT_H_AX, OUT_W_AX, KH_AX, KW_AX = 0, 1, 2, 3, 4, 5
+
 
 def load_data(path):
     with np.load(path) as f:
@@ -60,21 +62,20 @@ def conv_forward(x, kernels, bias, stride=1, padding=0):
     else:
         x_pad = x
 
-    out = np.zeros((N, F, out_h, out_w), dtype=x.dtype)
+    windows = np.lib.stride_tricks.sliding_window_view(x_pad, (KH, KW), axis=(2, 3))
+    windows = windows[:, :, ::stride, ::stride, :, :]
 
-    for n in range(N):
-        for f in range(F):
-            for y in range(out_h):
-                y_start = y * stride
-                y_end = y_start + KH
-                for x_pos in range(out_w):
-                    x_start = x_pos * stride
-                    x_end = x_start + KW
+    BATCH_AX, CH_AX, OUT_H_AX, OUT_W_AX, KH_AX, KW_AX = 0, 1, 2, 3, 4, 5
+    PATCH_ORDER = (BATCH_AX, OUT_H_AX, OUT_W_AX, CH_AX, KH_AX, KW_AX)
 
-                    patch = x_pad[n, :, y_start:y_end, x_start:x_end]
-                    out[n, f, y, x_pos] = np.sum(patch * kernels[f]) + bias[f]
+    cols = windows.transpose(PATCH_ORDER).reshape(N * out_h * out_w, -1)
+    w_col = kernels.reshape(F, -1)
 
-    cache = (x, kernels, bias, stride, padding)
+    # Single matmul for the entire batch
+    out = cols @ w_col.T + bias
+    out = out.reshape(N, out_h, out_w, F).transpose(BATCH_AX, OUT_W_AX, CH_AX, OUT_H_AX)
+
+    cache = (x.shape, kernels, stride, padding, cols, x_pad.shape)
     return out, cache
 
 
@@ -87,38 +88,31 @@ def conv_backward(dout, cache):
     dout: (N, F, out_h, out_w)
     cache: (x, kernels, bias, stride, padding)
     """
-    x, kernels, _bias, stride, padding = cache
-    N, _C, _H, _W = x.shape
+    x_shape, kernels, stride, padding, cols, x_pad_shape = cache
+    N, C, H, W = x_shape
     F, _, KH, KW = kernels.shape
     _, _, out_h, out_w = dout.shape
 
-    if padding > 0:
-        x_pad = np.pad(
-            x,
-            ((0, 0), (0, 0), (padding, padding), (padding, padding)),
-            mode="constant",
-        )
-    else:
-        x_pad = x
+    dout_col = dout.transpose(BATCH_AX, OUT_H_AX, OUT_W_AX, CH_AX).reshape(
+        N * out_h * out_w, F
+    )
+    w_col = kernels.reshape(F, -1)
 
-    dx_pad = np.zeros_like(x_pad)
-    dkernels = np.zeros_like(kernels)
-    dbias = np.sum(dout, axis=(0, 2, 3))
+    dbias = np.sum(dout, axis=(BATCH_AX, OUT_H_AX, OUT_W_AX))
+    dkernels = (dout_col.T @ cols).reshape(F, C, KH, KW)
 
-    for n in range(N):
-        for f in range(F):
-            for y in range(out_h):
-                y_start = y * stride
-                y_end = y_start + KH
-                for x_pos in range(out_w):
-                    x_start = x_pos * stride
-                    x_end = x_start + KW
+    dcols = dout_col @ w_col
+    dwindows = dcols.reshape(N, out_h, out_w, C, KH, KW).transpose(
+        BATCH_AX, OUT_W_AX, CH_AX, OUT_H_AX, KH_AX, KW_AX
+    )
 
-                    patch = x_pad[n, :, y_start:y_end, x_start:x_end]
-                    grad = dout[n, f, y, x_pos]
+    dx_pad = np.zeros(x_pad_shape, dtype=dout.dtype)
+    for ky in range(KH):
+        y_end = ky + out_h * stride
+        for kx in range(KW):
+            x_end = kx + out_w * stride
+            dx_pad[:, :, ky:y_end, kx:x_end:stride] += dwindows[:, :, :, :, ky, kx]
 
-                    dkernels[f] += patch * grad
-                    dx_pad[n, :, y_start:y_end, x_start:x_end] += kernels[f] * grad
     # Remove padding from dx_pad so dx matches the original input shape (N, C, H, W)
     if padding > 0:
         dx = dx_pad[:, :, padding:-padding, padding:-padding]
@@ -134,25 +128,13 @@ def maxpool_forward(x, pool_size=2, pool_stride=2):
     x: (N, C, H, W)
     """
     N, C, H, W = x.shape
+    out_h = H // pool_size
+    out_w = W // pool_size
 
-    out_h = (H - pool_size) // pool_stride + 1
-    out_w = (W - pool_size) // pool_stride + 1
+    x_reshaped = x.reshape(N, C, out_h, pool_size, out_w, pool_size)
+    out = x_reshaped.max(axis = (3, 5))
 
-    out = np.zeros((N, C, out_h, out_w), dtype=x.dtype)
-
-    for n in range(N):
-        for c in range(C):
-            for y in range(out_h):
-                y_start = y * pool_stride
-                y_end = y_start + pool_size
-                for x_pos in range(out_w):
-                    x_start = x_pos * pool_stride
-                    x_end = x_start + pool_size
-
-                    patch = x[n, c, y_start:y_end, x_start:x_end]
-                    out[n, c, y, x_pos] = np.max(patch)
-
-    cache = (x, pool_size, pool_stride)
+    cache = (x_reshaped, out, x.shape, pool_size)
     return out, cache
 
 
@@ -162,28 +144,14 @@ def maxpool_backward(dout, cache):
     dout: (N, C, out_h, out_w)
     cache: (x, pool_size, pool_stride) (from maxpool_forward)
     """
+    x_reshaped, out, x_shape, pool_size = cache
 
-    x, pool_size, pool_stride = cache
-    N, C, _H, _W = x.shape
-    _, _, out_h, out_w = dout.shape
+    # Mask of positions that match window size
+    mask = x_reshaped == out[:, :, :, None, :, None]
+    mask_sum = np.sum(mask, axis=(3, 5), keepdims=True)
+    dx_reshaped = (mask / mask_sum) * dout[:, :, :, None, :, None]
 
-    dx = np.zeros_like(x)
-
-    for n in range(N):
-        for c in range(C):
-            for y in range(out_h):
-                y_start = y * pool_stride
-                y_end = y_start + pool_size
-                for x_pos in range(out_w):
-                    x_start = x_pos * pool_stride
-                    x_end = x_start + pool_size
-
-                    patch = x[n, c, y_start:y_end, x_start:x_end]
-                    # Find the (row, col) position of the max val inside this window
-                    max_y, max_x = np.unravel_index(np.argmax(patch), patch.shape)
-                    dx[n, c, y_start + max_y, x_start + max_x] += dout[n, c, y, x_pos]
-
-    return dx
+    return dx_reshaped.reshape(x_shape)
 
 
 def main():
@@ -212,10 +180,10 @@ def main():
     batch_size = 64
 
     # split images into validation and training set
-    # x_val, y_val = x_train[val_idx], y_train[val_idx]
-    x_val, y_val = x_train[:100], y_train[:100]
-    # x_train, y_train = x_train[train_idx], y_train[train_idx]
-    x_train, y_train = x_train[:500], y_train[:500]
+    x_val, y_val = x_train[val_idx], y_train[val_idx]
+    # x_val, y_val = x_train[:100], y_train[:100]
+    x_train, y_train = x_train[train_idx], y_train[train_idx]
+    # x_train, y_train = x_train[:500], y_train[:500]
 
     # Preprocessing:
     # Step 1: Insert channel dim of 1 for grayscale and normalize so that every pixel value is between [0, 1]
@@ -339,6 +307,29 @@ def main():
             f"Validation Loss: {val_loss:.4f}, Acc: {val_acc:.4f}\n",
         )
 
+    test_loss_sum = 0.0
+    test_correct = 0
+    num_test = x_test.shape[0]
+
+    for start in range(0, num_test, batch_size):
+        end = start + batch_size
+        x_test_batch = x_test[start:end]
+        y_test_batch = test_labels[start:end]
+        n = x_test_batch.shape[0]
+
+        test_conv, _ = conv_forward(x_test_batch, kernels, conv_bias, stride, padding)
+        test_relu = relu(test_conv)
+        test_pool, _ = maxpool_forward(test_relu, pool_size, pool_stride)
+        test_flat = test_pool.reshape(n, -1)
+        test_probs = softmax(test_flat @ weights_fc + bias_fc)
+
+        test_loss_sum += -np.sum(y_test_batch * np.log(test_probs + epsilon))
+        test_correct += np.sum(np.argmax(test_probs, axis=1) == np.argmax(y_test_batch, axis = 1))
+
+    test_loss = test_loss_sum / num_test
+    test_acc = test_correct / num_test
+
+    print(f"Final Test Loss: {test_loss:.4f}, Test Acc: {test_acc:.4f}")
 
 if __name__ == "__main__":
     main()
