@@ -1,5 +1,8 @@
-recipe-name:
-    @ echo "This is a recipe!"
+format:
+    @ uv run ruff format
 
-another-recipe:
-    @ echo "This is another recipe!"
+check:
+    @ uv run ruff check
+
+run:
+    @ uv run cnn.py
